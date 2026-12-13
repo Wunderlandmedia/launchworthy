@@ -62,6 +62,16 @@ The engine: how data moves, gets stored, and holds up under load. (Connection po
 - [ ] Handlers return meaningful status codes (400/401/403/404/500), not 200 for everything. All-200 = `[MEDIUM]`.
 - [ ] No raw error objects or stack traces returned to clients (leaks internals) = `[HIGH]`. Inconsistent error shapes = `[LOW]`.
 
+**Public API surface (docs pages, playgrounds, GraphQL introspection):**
+
+The interactive docs page and the GraphQL workbench that made development easy stay on in production unless someone turns them off. Builders treat the spec and the schema as internal. Anyone with the URL can read them: every route, including the ones the UI never links, and every type, field, and argument, including the ones the UI never queries. This hands over no data. It hands over the map, and every unprotected route on it is one request away instead of a guess away.
+
+- [ ] API docs pages and spec files are served on purpose or not at all. Look for `swagger-ui-express`, `swagger-ui-dist`, `@hono/swagger-ui`, or `@nestjs/swagger` (`SwaggerModule.setup`) mounted with no environment or session condition, and for FastAPI, which serves `/docs`, `/redoc`, and `/openapi.json` unless `docs_url`, `redoc_url`, or `openapi_url` is set to `None`. A spec or docs page reachable logged out in production that lists admin, internal, or operational routes = `[HIGH]`. One that lists only an API meant for outside developers = `[MEDIUM]` until the user confirms it is intended, then not a finding.
+- [ ] GraphQL (if `graphql`, `@apollo/server`, `graphql-yoga`, `mercurius`, or `graphql-http`): introspection is off in production unless the API is public by design. Apollo Server turns it off by itself when `NODE_ENV` is `production`, so there the finding is an explicit `introspection: true` or a deploy that never sets `NODE_ENV`. GraphQL Yoga keeps it on until the `useDisableIntrospection` plugin is added. For any other server, assume it is on unless the code shows the setting or validation rule that turns it off. Introspection answering a logged-out caller in production = `[HIGH]`. A GraphiQL or playground page served in production = `[MEDIUM]` on top (Yoga: `graphiql: false`).
+- [ ] With introspection off, error messages can still spell the schema out: a wrong field name comes back with "Did you mean" and the right one. Suggestions left on while introspection is off = `[LOW]` (Apollo Server 4 and 5: `hideSchemaDetailsFromClientErrors: true`).
+- [ ] MANUAL CHECK NEEDED. Steps: "Logged out, against production, run the two commands in `evidence-interview.md` (Public API surface row)." Evidence: the status code per path and the one-line GraphQL response, never a whole spec file.
+- [ ] Score the map, not the territory. Turning the docs page off protects nothing behind it: a route that answers without a session is its own Domain 3 finding whether or not it is listed. Report what the spec or schema names that the UI never shows ("`/openapi.json` lists `DELETE /api/admin/users/{id}`"), because that line is what makes the finding land.
+
 **Response over-exposure (canonical home for what a response body contains):**
 
 The ownership check in Domain 3 asks whether this caller may see this row. This asks what is inside the row once they may. AI tools reach for `select('*')` and `return user` because it works on the screen, and the screen is the wrong place to look: the fields nobody renders are still in the response body, in the network tab, and in the page source. That is where the email addresses, the password hashes, the reset tokens, the internal flags, and the other user's Stripe id are sitting. Nothing errors, nothing looks wrong, and the endpoint is paginated, so collecting it is a loop and not an exploit.
@@ -133,6 +143,19 @@ The numbers below are anchors, not gospel; plans change and they differ per host
 - [ ] MANUAL CHECK NEEDED (which plan, and the largest real input). Steps: "In your host's dashboard, name the plan this project is on and open the function settings; paste the request-size and duration limits it shows. Then tell me the largest file a real user would upload and the slowest generation this app performs." Evidence: the plan name plus the two limits, and a realistic input size. Every ceiling in this cluster depends on the plan, so an unknown plan leaves these checks provisional rather than passing.
 - [ ] **Scoring rule:** platform limits cannot be scored `PASS` because nothing has broken yet. Local development enforces none of them, so "it works" is evidence about a laptop. Report the comparison in both numbers and name the route: "`app/api/upload/route.ts` accepts up to 25 MB, the deploy target stops the request at 4.5 MB." Where the plan is unknown, say so and mark it provisional.
 
+**Unbounded reads (one request, the whole table):**
+
+A list endpoint that takes its page size from the caller has no page size. `?limit=100000` asks one request to read, serialize, and send the whole table, and it costs the caller nothing to repeat. A rate limit does not see it, because a rate limit counts requests and this is one request.
+
+```bash
+grep -rnE "(limit|perPage|per_page|pageSize|page_size|take|first)['\"]?\)?[ ]*(=|:|,)" app/ src/ lib/ server/ | grep -iE "query|searchParams|params|body"
+```
+
+- [ ] A page size read from the query string or body reaches the database with no ceiling. A pass is a number in the code: a clamp (`Math.min(limit, 100)`), a maximum in the request schema (`z.coerce.number().max(100)`), or a fixed page size the caller cannot change. No ceiling = `[HIGH]` when the route answers logged-out callers or each row triggers a paid call, else `[MEDIUM]`.
+- [ ] A list route with no limit at all (a `findMany()` with no `take`, a `select` with no `limit` or `range`, a `find()` with no `.limit(`) on a table that grows with users = `[MEDIUM]`. It works with 40 rows in development and times out with 40,000.
+- [ ] GraphQL: one request can ask for the same work thousands of times, by nesting a relationship inside itself (`author { posts { author { posts ...`) or by repeating an expensive field under different aliases. No depth or cost ceiling on the server = `[MEDIUM]`, raised to `[HIGH]` when the endpoint answers logged-out callers. Request batching is off by default in Apollo Server and GraphQL Yoga; turned on (`allowBatchedHttpRequests: true`, `batching: true`) with no cap on operations per request, it multiplies the same problem and slips under a per-request rate limit = `[MEDIUM]`.
+- [ ] Score it from the code. The ceiling is a number that is either written down or not, so this needs no live test. Report the route and the missing number: "`GET /api/posts?limit=` passes the value straight to `take`."
+
 **External and AI API resilience (canonical home for 429 handling):**
 - [ ] AI calls have error handling; they fail and time out often. None = `[HIGH]`. No loading feedback = `[MEDIUM]`.
 - [ ] No handling of HTTP 429 (rate limited) from external APIs you depend on = `[MEDIUM]`.
@@ -203,13 +226,46 @@ RLS enabled on every table is not the whole answer. A server route that queries 
 - [ ] Reaching for the service-role client to make a query work is a finding, not a fix. A route using service-role for reads that an ordinary authenticated client could do under RLS = `[HIGH]`; it removes the safety net for no gain. The legitimate uses are narrow: cross-user admin work, background jobs with no user session, webhook handlers.
 - [ ] Score RLS accordingly. Any data path that reaches user data through service-role code without its own ownership check keeps the RLS check off `PASS`, however clean `pg_tables` looks. Report it as the RLS false green, name the file and route, and treat the tables reachable that way as unprotected on that path.
 
+**Mongo queries shaped by the request (if `mongoose` or `mongodb`):**
+
+A Mongo filter is an object, and so is a JSON body. `User.findOne({ email: req.body.email, resetToken: req.body.token })` expects two strings. Send `{"token": {"$ne": null}}` and the second condition stops meaning "equals this token" and starts meaning "has any token": the query matches without the caller knowing the value. The same holds for query strings wherever the parser builds nested objects (`?token[$ne]=`; Express 4 does by default, Express 5 when `query parser` is `extended`). The Input validation check in Domain 2 passes once a schema exists somewhere. This one asks whether every value that reaches a filter has been pinned to a plain value first.
+
+- [ ] Request values go into `find`, `findOne`, `findOneAndUpdate`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany`, or `countDocuments` filters only after each one is known to be a string, number, or id. Unpinned values in a filter that decides whose document it is (sign-in, password reset, token lookups, any update or delete) = `[CRITICAL]`; in other read filters = `[HIGH]`.
+- [ ] The whole body is never the filter or the update. `find(req.body)`, `deleteMany(req.body)` (an empty body matches every document), or `updateOne(filter, req.body)` (the caller picks the fields and the operators) = `[CRITICAL]`.
+- [ ] `$where` or `$function` assembled from request input runs caller-written JavaScript inside the database = `[CRITICAL]`. With a constant expression, flag it `[LOW]` for review.
+- [ ] What counts as pinned: a per-field schema (`z.string()`, a Valibot `string()`), an explicit `String(value)` or `typeof value === 'string'` check, or Mongoose `sanitizeFilter` (`mongoose.set('sanitizeFilter', true)` or `.setOptions({ sanitizeFilter: true })`), which wraps operator-shaped values in `$eq`. What does not: the Mongoose `strict` option (it governs unknown fields on writes), Mongoose query casting (it casts the operator's value and keeps the operator), or a validation schema that exists elsewhere in the file and is not applied to this value. See `fixes/input-validation.md`.
+
 **Firebase Security Rules (if Firebase):**
 - [ ] The Firebase config object (apiKey, projectId, etc.) is public by design and belongs in the frontend. Do not flag it as a secret leak; security comes from Rules, not from hiding the config.
 - [ ] Check `firestore.rules` / database rules. Test/open mode (`allow read, write: if true;` or a global open expiry) = `[CRITICAL]`. No rules file tracked in the repo = `[HIGH]`. See `fixes/firebase-rules.md`.
 
+**Realtime and WebSocket channels (if `ws`, `socket.io`, a raw `upgrade` handler, or Supabase Realtime):**
+
+The socket is a second front door, and every check above was run on the first one. Session checks in route handlers, the proxy or middleware, and CORS settings do not apply to it: browsers do not enforce CORS on WebSocket connections, so the server is the only thing deciding who gets in and what they hear.
+
+- [ ] The connection is authenticated when it opens. `ws`: the session is verified in the HTTP server's `upgrade` handler before `handleUpgrade`. `socket.io`: an `io.use(` middleware verifies the token or cookie from the handshake and refuses with `next(err)`. A server that accepts every connection, or learns who the user is from a later message the client sends (`socket.on('join', ({ userId }) => ...)`) = `[HIGH]`, raised to `[CRITICAL]` when the channel carries per-user data.
+- [ ] Rooms and topics are joined by the server's decision, not the client's request. A handler that joins whatever room name the client sends (`socket.join(data.room)`) with no check that this user belongs there lets a second account listen to the first = `[CRITICAL]` for private conversations, orders, or notifications.
+- [ ] A socket that authenticates by cookie checks where the page that opened it came from. The `cors` option in `socket.io` covers its HTTP polling only; the WebSocket connection needs its own `Origin` comparison (`allowRequest` in `socket.io`, the `upgrade` handler in `ws`). Cookie-authenticated socket with no `Origin` check and a session cookie set to `sameSite: 'none'` = `[HIGH]`: a page on another site can open the socket as the visiting user. With `lax` or `strict` on the cookie = `[LOW]`.
+- [ ] Supabase Broadcast and Presence: a channel is open to anyone holding the anon or publishable key unless it is created with `config: { private: true }`, policies exist on `realtime.messages`, and "Allow public access" is turned off in the project's Realtime settings. Per-user or per-team data sent over a channel without `private: true` = `[HIGH]`, `[CRITICAL]` when the topic name is guessable (a user id, an order number). The dashboard setting is MANUAL CHECK NEEDED.
+- [ ] Supabase Postgres Changes: only tables in the `supabase_realtime` publication stream, and a change goes only to subscribers whose role can read the row. So the RLS finding carries over: a table in the publication with RLS off is a live feed of every insert and update to any visitor, on top of the `[CRITICAL]` already scored above. Delete events are not filtered by RLS; on a table with RLS on they carry the primary key only.
+- [ ] MANUAL CHECK NEEDED. Steps and evidence are in `evidence-interview.md` (Realtime channel row): the socket opened from a logged-out private window, and whether messages arrive.
+
 **Admin protection:**
 - [ ] Admin pages enforce auth at middleware/layout level, not a hidden URL. Reachable by guessing the path = `[CRITICAL]`.
 - [ ] Admin/privileged endpoints verify the caller's role server-side. Missing = `[CRITICAL]`.
+
+**Guards the router does not agree with (path and method variants):**
+
+A guard that lives outside the handler (a Next.js `proxy.ts` or `middleware.ts` matcher, an `app.use('/admin', ...)` mount, a hand-written `if (pathname.startsWith(...))`, a list of protected paths) and the router are two separate descriptions of the same URLs. The guard protects only the requests both descriptions agree on. Every difference between them is a way to reach the handler without passing the guard, and nothing shows it until someone types the variant.
+
+- [ ] Read each guard next to the routes it is meant to cover and compare what each accepts. A difference on a route where the guard is the only session check = `[CRITICAL]`; where the guard only carries a rate limit = `[HIGH]`. The differences to look for:
+  - Coverage: the matcher lists pages (`/dashboard/:path*`) while the route handlers, server actions, or API routes that serve the same data sit outside it.
+  - Case and trailing slash: Express matches `/Admin` and `/admin/` to an `/admin` route unless `case sensitive routing` and `strict routing` are turned on. A guard written as a string comparison (`req.path === '/admin'`, `protectedPaths.includes(req.path)`) or a case-sensitive rule in a reverse proxy in front does not.
+  - Encoding and doubled slashes: the guard compares the raw path, the router matches the decoded or normalized one (`/api//admin`, `%2f`).
+  - Version and alias prefixes: the guard lists `/v2/admin`, the router still serves `/v1/admin` or mounts the same handlers under a second prefix.
+  - Methods: the guard checks `POST` and `PUT`; the handler also exports `DELETE` or `PATCH`, or is registered with `app.all`.
+- [ ] The durable fix is a session check inside each handler, with the outer guard kept as a convenience. Next.js documents the same rule for Server Functions: verify inside each one instead of relying on the proxy alone. See `fixes/auth-ownership.md`.
+- [ ] MANUAL CHECK NEEDED. Steps: "Logged out, call one protected route three ways: the exact path, the path with one letter's case changed, and the path with a trailing slash. Repeat with a method the page never uses." Evidence: the status codes. A 2xx or a 3xx to anything but the login page, where the exact path returns 401 or 403, is the finding.
 
 **Secret exposure:**
 - [ ] Any admin token, service key, database URL, or third-party secret behind a public env prefix (`NEXT_PUBLIC_`, `VITE_`, `PUBLIC_`, `EXPO_PUBLIC_`, `REACT_APP_`) = `[CRITICAL]`. SvelteKit note: anything under `PUBLIC_` (read via `$env/static/public`) ships to the browser; secrets must use a non-public name via `$env/static/private`. Exceptions: the Supabase anon or publishable key and the Firebase config are meant to be public.
@@ -218,6 +274,15 @@ RLS enabled on every table is not the whole answer. A server route that queries 
 
 **Cookie configuration:**
 - [ ] Auth cookies: `httpOnly` true (missing = `[HIGH]`), `secure` true in production (missing = `[HIGH]`), `sameSite` lax/strict (missing = `[MEDIUM]`).
+
+**Hand-rolled OAuth sign-in (only when the app runs the flow itself):**
+
+Skip this cluster when Supabase Auth, Firebase Auth, Clerk, Auth0, Auth.js, or Better Auth owns the sign-in: the flow protections are theirs. It applies when the code builds the authorize URL and handles the callback itself (a raw `/callback` or `/oauth/` route, `oauth4webapi`, `openid-client`, a direct `fetch` to a provider's token endpoint). Tutorial code for this gets the user signed in and leaves out the three things that tie the flow to the person who started it.
+
+- [ ] The callback only completes a sign-in this browser started. A `state` value (or an OpenID Connect `nonce`, or PKCE) is generated per attempt, kept in the session or a cookie, and compared in the callback. No `state`, `nonce`, or PKCE anywhere, or a `state` that is sent and never compared = `[HIGH]`: a link prepared by someone else signs the visitor into the account that someone else chose.
+- [ ] `redirect_uri` is a constant from configuration, not built from the request. One assembled from the `Host` or `x-forwarded-host` header, or taken from a query parameter, sends the authorization code wherever the caller points it, as far as the provider's registered list allows = `[HIGH]`. If the app itself issues codes to other clients, registered redirect URIs are compared by exact string match; `startsWith`, `includes`, or an unanchored regex = `[HIGH]`.
+- [ ] A client that cannot keep a secret (an SPA or mobile app doing the code exchange itself) uses PKCE: a `code_challenge` on the authorize request and a `code_verifier` on the exchange. Missing = `[HIGH]`. The current OAuth security guidance (RFC 9700) requires it for these clients and recommends it for server-side ones.
+- [ ] MANUAL CHECK NEEDED. Steps: "In a private window, start sign-in and stop on the provider's page. Come back to your callback URL with the `state` value changed by one character." Evidence: what the app did. Anything but a refusal is the finding.
 
 **Dependencies and git hygiene:**
 - [ ] Audit the production dependencies with the project's own lockfile and package manager: `npm audit --omit=dev`, `pnpm audit --prod`, `yarn npm audit --environment production` (Yarn 2+), `bun audit --prod`, `pip-audit`. Critical vulns = `[HIGH]`, high vulns = `[MEDIUM]`.
@@ -255,6 +320,14 @@ RLS enabled on every table is not the whole answer. A server route that queries 
 - [ ] No rate limiting anywhere = `[HIGH]`. See `fixes/rate-limiting.md`.
 - [ ] A limiter that counts in memory (`express-rate-limit` with its default store, a module-scope `Map`, an LRU cache) on serverless, or on any host running more than one instance, counts per instance, and every new instance starts at zero. Score it as no rate limit.
 - [ ] The limiter keys on a client IP the client can forge. A raw `x-forwarded-for` is client-controlled wherever a proxy appends to it (Cloudflare does), so a script sends a fresh value per request and never reaches the limit. Key on the header the host sets: Vercel `x-real-ip` (Vercel also overwrites `x-forwarded-for`), Cloudflare `cf-connecting-ip`, Netlify Functions `context.ip`. A forgeable key on a paid or auth endpoint scores as no limit there.
+
+**Forwarded headers the app believes (canonical home for `X-Forwarded-*` trust):**
+
+`X-Forwarded-For`, `X-Forwarded-Host`, and `X-Real-IP` are ordinary request headers. Any caller can send them. They carry the truth only when the last proxy in front of the app overwrites them, and the app then trusts exactly that hop. Configuration that widens the trust turns the caller's own claim into the app's idea of who and where they are. The rate limiting bullet above covers the limiter key; this is the setting behind it.
+
+- [ ] Express `trust proxy` matches the deployment. The default is off. `app.set('trust proxy', true)` takes the left-most `X-Forwarded-For` entry as `req.ip`, and that entry is whatever the caller sent unless a proxy replaced it. Pass the number of proxies actually in front (`1` behind a single load balancer) or their addresses instead. `true` with an IP-keyed limiter, an IP allowlist, or IP-based lockout depending on `req.ip` = `[HIGH]`; with only logs depending on it = `[MEDIUM]`.
+- [ ] A reverse proxy config in the repo passes the client's header through instead of setting it. nginx `proxy_set_header X-Forwarded-For $http_x_forwarded_for;` (or `X-Real-IP` set from a request header) forwards the caller's claim; `$remote_addr` is the address nginx saw, and `$proxy_add_x_forwarded_for` appends it to what the client sent, so only the last entry is the proxy's. Same severities as above.
+- [ ] Links are built from a configured site URL, not from the request. Password reset, invite, and verification links assembled from `x-forwarded-host`, `req.hostname` with `trust proxy` on, or the `Host` header point at whatever host the caller named, and the email arrives from the real app = `[HIGH]`.
 
 ---
 
