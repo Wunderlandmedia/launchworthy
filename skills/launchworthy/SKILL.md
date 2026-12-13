@@ -43,7 +43,9 @@ Read `package.json` (or `requirements.txt`, `pyproject.toml`, `go.mod`, etc.) an
 
 **Framework:** `next` (Next.js), `@tanstack/react-start` (TanStack Start, full-stack React on Vite), `@sveltejs/kit` (SvelteKit), `svelte` without kit (Svelte SPA on Vite), `astro`, `@remix-run/*` or React Router v7 (Remix), `vite` + `react` with none of the above (Vite React SPA, common from Lovable/Bolt/v0), `express`/`fastify`/`hono` (Node API), `fastapi`/`flask`/`django` (Python). Detection order matters: TanStack Start, SvelteKit, Astro, and many SPAs all depend on Vite, so check for the meta-framework package first before concluding it is a plain SPA. If none match, identify from the files and adapt.
 
-**Backend / data layer:** `@supabase/supabase-js` (Supabase, RLS is the make-or-break check), `firebase` (Firebase, Security Rules are the make-or-break check), `@prisma/client`/`drizzle-orm` (SQL ORM), `@directus/sdk`/`contentful`/`sanity`/`payload` (headless CMS), raw `pg`/`mysql2`/`mongodb` (direct driver).
+**Backend / data layer:** `@supabase/supabase-js` (Supabase, RLS is the make-or-break check), `firebase` (Firebase, Security Rules are the make-or-break check), `@prisma/client`/`drizzle-orm` (SQL ORM), `@directus/sdk`/`contentful`/`sanity`/`payload` (headless CMS), raw `pg`/`mysql2`/`mongodb` (direct driver), `mongoose` (MongoDB through an ODM; the request-shaped query checks apply).
+
+**API and realtime surface:** `graphql`/`@apollo/server`/`graphql-yoga`/`mercurius` (GraphQL: introspection and query-size checks apply), `swagger-ui-express`/`@nestjs/swagger`/`@hono/swagger-ui`/FastAPI (served API docs), `ws`/`socket.io`/Supabase `.channel(` (realtime: the socket needs its own session check).
 
 **Host (infer, then confirm with the user):** `vercel.json`/Next defaults (Vercel), `netlify.toml` (Netlify), `wrangler.*` (Cloudflare), `Dockerfile` (self-hosted container: Railway, Render, Fly, Coolify, a VPS), `railway.json`/`render.yaml`/`fly.toml` (that platform).
 
